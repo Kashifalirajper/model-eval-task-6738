@@ -1,0 +1,138 @@
+This is a great debugging exercise. The code has **six distinct bugs** that conspire to produce incorrect totals and duplicate writes. Let me walk through each one systematically.
+
+---
+
+## Bug 1: Stale cache returns every subsequent request unchanged
+
+```javascript
+if (cache[userId]) {
+  return cache[userId];
+}
+```
+
+Once the first order for a user completes, `cache[userId]` is set to a number (e.g., `100`). **Every future call** for that user hits this early return and hands back the stale value. A second order of `$50` still returns `$100`. The cache is write-once and never updated on subsequent orders.
+
+---
+
+## Bug 2: Race condition — concurrent requests read the same `previous` value
+
+This is the classic **read-modify-write** race. Consider two concurrent requests for the same user (`previous` DB value is `0`):
+
+| Time | Request A (amount=100) | Request B (amount=200) |
+|------|------------------------|------------------------|
+| T1   | `cache[userId]` is `undefined` — passes check | |
+| T2   | | `cache[userId]` is still `undefined` — passes check |
+| T3   | `await db.get()` → yields, resumes with `previous = 0` | |
+| T4   | | `await db.get()` → yields, resumes with `previous = 0` |
+| T5   | schedules `db.set(userId, 100)`, sets `cache = 100` | |
+| T6   | | schedules `db.set(userId, 200)`, **overwrites** `cache = 200` |
+| T7   | setTimeout fires: `db.set(userId, 100)` | |
+| T8   | | setTimeout fires: `db.set(userId, 200)` |
+
+**Result:** DB contains `200`, cache contains `200`. The correct answer is `300`. Request A's `$100` is silently lost.
+
+---
+
+## Bug 3: `setTimeout` makes the DB write fire-and-forget
+
+```javascript
+setTimeout(async () => {
+  await db.set(userId, previous + amount);
+}, 0);
+```
+
+Three problems here:
+
+1. **The function returns *before* the write is persisted.** The caller receives a "success" response while the data hasn't been saved yet. If the process crashes in between, the write is lost permanently.
+2. **Errors are silently swallowed.** A rejected promise inside a `setTimeout` callback becomes an unhandled rejection — no caller can catch it.
+3. **Write ordering is non-deterministic.** Two `setTimeout(..., 0)` callbacks for the same user can execute in any order, meaning the last-write-wins result is unpredictable.
+
+---
+
+## Bug 4: No per-user serialization (no locking)
+
+Between `await db.get()` and the deferred `db.set()`, there is a wide window where other requests for the same user interleave freely. There is no mechanism to serialize access per user, so every concurrent request for the same `userId` races against every other.
+
+---
+
+## Bug 5: Truthiness check on cache fails for `0`
+
+```javascript
+if (cache[userId]) { ... }
+```
+
+If a user's total were `0`, this evaluates to `false`, so the cache is bypassed. The check should be `cache[userId] !== undefined` or use `userId in cache`.
+
+---
+
+## Bug 6: `|| 0` masks legitimate falsy values
+
+```javascript
+const previous = await db.get(userId) || 0;
+```
+
+The `||` operator coerces `0`, `""`, `false`, and `null` to `0`. If the DB legitimately stores `0`, this works by accident — but if `db.get` returns an error or unexpected falsy value, it's silently swallowed. Use `?? 0` (nullish coalescing) to only default on `null`/`undefined`.
+
+---
+
+## Corrected Implementation
+
+The minimal safe fix: (1) add a per-user async lock, (2) `await` the DB write directly, (3) update the cache after each successful write, (4) use nullish coalescing.
+
+```javascript
+const cache = {};
+const locks = new Map();
+
+/**
+ * Simple per-key async lock. Concurrent callers for the same key
+ * queue up and execute one at a time. Different keys run in parallel.
+ */
+async function acquireLock(key) {
+  while (locks.has(key)) {
+    await locks.get(key);          // wait for the current holder to finish
+  }
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  locks.set(key, promise);
+  return () => {                   // release function
+    locks.delete(key);
+    resolve();
+  };
+}
+
+async function processOrder(userId, amount) {
+  const unlock = await acquireLock(userId);
+  try {
+    // Read: use cache if available, otherwise hit the DB
+    const previous = cache[userId] ?? (await db.get(userId)) ?? 0;
+
+    const newTotal = previous + amount;
+
+    // Write: await the DB write — do NOT defer with setTimeout
+    await db.set(userId, newTotal);
+
+    // Only update cache after a successful write
+    cache[userId] = newTotal;
+
+    return newTotal;
+  } finally {
+    unlock();   // always release, even if db.set throws
+  }
+}
+```
+
+---
+
+## Why each fix matters
+
+| Original problem | Fix applied | Why it works |
+|---|---|---|
+| Stale cache (returns old total forever) | Cache is **updated** after every successful write | Each order accumulates on top of the real running total |
+| Race condition (concurrent reads see same `previous`) | Per-user `acquireLock` serializes requests | Request B waits until Request A finishes, so it reads the updated value |
+| Fire-and-forget `setTimeout` | Direct `await db.set(...)` | The function only returns after the write is confirmed; errors propagate to the caller |
+| Silent error swallowing | `try/finally` + awaited write | DB failures throw to the caller; the lock is always released via `finally` |
+| Truthiness check fails for `0` | `?? 0` (nullish coalescing) + `cache[userId] ??` | Only `null`/`undefined` trigger the fallback; `0` is treated as a valid total |
+
+**Key design note:** The lock is per-`userId`, not global, so orders for *different* users still run fully in parallel. This avoids turning the whole service into a single-threaded bottleneck while ensuring correctness per user.
+
+In a real multi-instance deployment (multiple server processes), this in-process lock is not sufficient — you'd need a distributed lock (e.g., Redis `SETNX` / Redlock) or an atomic DB operation (`UPDATE users SET total = total + $amount WHERE id = $userId`). But for a single-process Node.js service, this is the minimal correct fix.

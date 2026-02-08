@@ -1,0 +1,109 @@
+You have several correctness bugs here beyond syntax.
+
+### What’s broken
+
+1. `if (cache[userId]) return cache[userId];` is logically wrong.
+   - It returns the old total **without adding `amount`**.
+   - After first cached write, later orders for that user can be ignored.
+   - It also fails for valid cached value `0` (falsy).
+
+2. Read-modify-write race (`get` then `set`) is not synchronized.
+   - Concurrent calls read same `previous`, compute different/same next values, then overwrite each other.
+   - This causes lost updates and incorrect totals.
+
+3. `setTimeout(..., 0)` makes DB write fire-and-forget.
+   - `processOrder` returns before persistence.
+   - Caller sees success even if DB write fails.
+   - Errors inside timeout are detached from request flow.
+
+4. Duplicate writes can happen.
+   - Two concurrent requests with same starting value both schedule `db.set` (often same value), so duplicate writes occur.
+   - With retries (client/network), this is even worse because function is not idempotent.
+
+5. Cache and DB can diverge.
+   - Cache is updated immediately, DB later.
+   - If DB write fails, cache is still advanced.
+   - No invalidation/TTL/error rollback.
+
+---
+
+### How incorrect totals happen (step-by-step)
+
+Assume DB has `100`, cache empty, two concurrent requests for same `userId`:
+
+- Req A: `amount=10`, Req B: `amount=20`.
+- Both miss cache.
+- Both `await db.get(userId)` and read `100`.
+- A schedules `db.set(110)`, B schedules `db.set(120)` via `setTimeout`.
+- Both return immediately (`110` and `120`) before DB is persisted.
+- Timers run in nondeterministic order:
+  - If B writes last, final DB = `120` (lost A’s +10).
+  - If A writes last, final DB = `110` (lost B’s +20).
+- Correct total should be `130`.
+
+Also, after one request caches `110`, next request may hit `if (cache[userId])` and return `110` without applying its amount at all.
+
+---
+
+### Minimal safe fix (single Node process)
+
+```js
+const cache = new Map();
+const userQueues = new Map();
+
+function enqueueByUser(userId, task) {
+  const prev = userQueues.get(userId) || Promise.resolve();
+
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  userQueues.set(userId, prev.then(() => gate));
+
+  return (async () => {
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (userQueues.get(userId) === prev.then(() => gate)) {
+        userQueues.delete(userId);
+      }
+    }
+  })();
+}
+
+async function processOrder(userId, amount) {
+  if (!Number.isFinite(amount)) {
+    throw new Error("Invalid amount");
+  }
+
+  return enqueueByUser(userId, async () => {
+    const current = cache.has(userId)
+      ? cache.get(userId)
+      : ((await db.get(userId)) ?? 0);
+
+    const next = current + amount;
+
+    // Persist before reporting success to caller.
+    await db.set(userId, next);
+
+    cache.set(userId, next);
+    return next;
+  });
+}
+```
+
+---
+
+### Why this works
+
+1. Every order still applies `amount` (cache is used as base, not as early return).
+2. Per-user serialization removes same-user races in read-modify-write.
+3. DB write is awaited, so success means persisted.
+4. Cache updates only after successful DB write, reducing divergence.
+5. `cache.has(...)` handles cached `0` correctly.
+
+---
+
+### Production note (important)
+
+This fix is safe for a **single process**. If you run multiple instances/pods, in-memory locks are insufficient. Then use DB-level atomic update/transaction (for example `UPDATE ... SET total = total + ? RETURNING total`) or a distributed lock/idempotency key.

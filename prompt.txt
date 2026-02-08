@@ -1,0 +1,20 @@
+You are a senior JavaScript engineer helping debug a production Node.js service. The API intermittently returns incorrect order totals and sometimes duplicates database writes. The system uses asynchronous functions, promises, and shared in-memory caching. Carefully analyze the following code and explain all bugs, not just syntax errors. Identify race conditions, logic mistakes, incorrect async usage, and data consistency problems. Then provide a corrected implementation and explain why your fix works. Do not rewrite the architecture unless necessary, focus on minimal safe fixes.
+
+let cache = {};
+
+async function processOrder(userId, amount) {
+  if (cache[userId]) {
+    return cache[userId];
+  }
+
+  const previous = await db.get(userId) || 0;
+
+  setTimeout(async () => {
+    await db.set(userId, previous + amount);
+  }, 0);
+
+  cache[userId] = previous + amount;
+  return cache[userId];
+}
+
+Assume multiple concurrent requests can call this function at the same time. Explain step-by-step how incorrect totals or duplicate writes can occur and describe how to fix them safely in a real production backend.
